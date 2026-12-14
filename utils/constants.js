@@ -1,6 +1,6 @@
 // Environment related set up
 export const IS_PRODUCTION = true;
-export const DOMAIN_TYPE = IS_PRODUCTION ? 'production' : 'production';
+export const DOMAIN_TYPE = IS_PRODUCTION ? 'test' : 'test';
 // export const BASE_URL = `https://webtracker${IS_PRODUCTION ? 'dev' : ''}.infoware.xyz`;
 export const BASE_URL = 'https://webtrackerprod.infoware.xyz';
 
