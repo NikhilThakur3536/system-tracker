@@ -37,12 +37,50 @@ async function withSettingsRetry(write) {
     try {
       return await write();
     } catch (error) {
+      if (error instanceof SyntaxError && repairSettingsFile()) continue;
       if (!isRetryableFsError(error) || attempt >= SETTINGS_WRITE_ATTEMPTS) {
         throw error;
       }
       await new Promise((resolve) => setTimeout(resolve, delay));
       delay *= 2;
     }
+  }
+}
+
+// A damaged settings.json makes every read and save fail, forever. Keep a copy
+// and rewrite it, salvaging the valid data in front of any trailing garbage.
+// Returns true when the file was repaired.
+function repairSettingsFile() {
+  try {
+    const file = rawSettings.file();
+    const text = fs.readFileSync(file, 'utf8');
+    let damage;
+
+    try {
+      JSON.parse(text);
+      return false;
+    } catch (error) {
+      damage = error;
+    }
+
+    let salvaged = {};
+    const position = Number(/position (\d+)/.exec(damage.message)?.[1]);
+    try {
+      if (position) salvaged = JSON.parse(text.slice(0, position));
+    } catch (error) {
+      // Nothing usable: start with empty settings.
+    }
+
+    fs.copyFileSync(file, `${file}.corrupt`);
+    fs.writeFileSync(file, JSON.stringify(salvaged));
+    console.error('Repaired damaged settings file:', damage.message);
+    return true;
+  } catch (error) {
+    // No settings file yet, or it cannot be read right now.
+    if (error.code !== 'ENOENT') {
+      console.error('Failed to repair settings file:', error);
+    }
+    return false;
   }
 }
 
@@ -57,6 +95,7 @@ function withSettingsRetrySync(write) {
     try {
       return write();
     } catch (error) {
+      if (error instanceof SyntaxError && repairSettingsFile()) continue;
       if (!isRetryableFsError(error) || attempt >= SETTINGS_WRITE_ATTEMPTS) {
         throw error;
       }
@@ -107,6 +146,9 @@ const gotTheLock = app.requestSingleInstanceLock();
 if (!gotTheLock) {
   process.exit(0);
 }
+
+// Before anything reads the settings.
+repairSettingsFile();
 
 // API
 const { default: axios } = require('axios');
@@ -2938,6 +2980,8 @@ async function captureAndSaveScreenshot() {
     }
   } catch (error) {
     console.error('Error capturing or uploading screenshot:', error);
+    if (!error?.isAxiosError)
+      writeUploadLog(`FAILED screenshot: ${error?.message}`);
     if (unsent) queueScreenshot(...unsent);
     if (error?.isAxiosError) recordUploadResult(false, error, 'screenshots');
   } finally {
@@ -3050,6 +3094,9 @@ async function uploadAppWebsiteDetails() {
     }
   } catch (error) {
     console.error('Error uploading app website details:', error);
+    if (!error?.isAxiosError) {
+      writeUploadLog(`FAILED app/website details: ${error?.message}`);
+    }
     if (unsent) queueAppWebsiteDetails(...unsent);
     if (error?.isAxiosError) {
       recordUploadResult(false, error, 'app usage details');
@@ -3059,6 +3106,10 @@ async function uploadAppWebsiteDetails() {
 
 // Function to start app website details interval
 async function startAppWebsiteDetailsInterval() {
+  writeUploadLog(
+    `Tracking: screenshots every ${captureIntervalMinutes || DEFAULT_CAPTURE_INTERVAL} min, app/website details every ${appWebsiteDetailsMinutes || DEFAULT_APP_WEBSITE_DETAILS_INTERVAL} min`
+  );
+
   if (appWebsiteDetailsInterval) {
     stopAppWebsiteDetailsInterval();
   }
