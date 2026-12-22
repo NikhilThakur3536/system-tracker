@@ -8,6 +8,7 @@ const {
   Menu,
   crashReporter,
   nativeImage,
+  shell,
 } = require('electron');
 const { machineIdSync } = require('node-machine-id');
 //updates
@@ -117,6 +118,66 @@ const API_TIMEOUT_MS = 30 * 1000;
 const UPLOAD_TIMEOUT_MS = 2 * 60 * 1000;
 const CRASH_REPORT_TIMEOUT_MS = 5 * 1000;
 axios.defaults.timeout = API_TIMEOUT_MS;
+
+// ============= UPLOAD LOG =============
+// One line per upload request in upload-log.txt (tray menu > Open Upload Log).
+// Tokens, signed-URL query strings and file contents are never written.
+const UPLOAD_LOG_MAX_BYTES = 1024 * 1024;
+
+function getUploadLogPath() {
+  return path.join(app.getPath('userData'), 'upload-log.txt');
+}
+
+function writeUploadLog(line) {
+  try {
+    const file = getUploadLogPath();
+
+    // Keep one previous file so the log can't grow without limit.
+    if (fs.existsSync(file) && fs.statSync(file).size >= UPLOAD_LOG_MAX_BYTES) {
+      fs.renameSync(file, `${file}.old`);
+    }
+
+    fs.appendFileSync(file, `${new Date().toLocaleString()}  ${line}\n`);
+  } catch (error) {
+    console.error('Failed to write upload log:', error);
+  }
+}
+
+function logUploadRequest(config, result) {
+  const method = String(config?.method || '').toUpperCase();
+  const url = String(config?.url || '').split('?')[0];
+
+  // Only uploads: PUT to S3 and the media APIs around it.
+  if (method !== 'PUT' && !url.includes('/media/')) return;
+
+  let fileName = '';
+  try {
+    const body =
+      typeof config.data === 'string' ? JSON.parse(config.data) : null;
+    const names = body?.fileName
+      ? [body.fileName]
+      : (body?.files || []).map((file) => file.fileName);
+    if (names.length) fileName = `  file=${names.join(', ')}`;
+  } catch (error) {
+    // The body is not JSON: no file name to show.
+  }
+
+  writeUploadLog(`${result}  ${method} ${url}${fileName}`);
+}
+
+axios.interceptors.response.use(
+  (response) => {
+    logUploadRequest(response.config, `OK ${response.status}`);
+    return response;
+  },
+  (error) => {
+    logUploadRequest(
+      error?.config,
+      `FAILED ${error?.response?.status || error?.code || error?.message}`
+    );
+    return Promise.reject(error);
+  }
+);
 
 // Environment related set up
 const IS_PRODUCTION = true;
@@ -1868,6 +1929,15 @@ function createTray() {
       click: showMainWindow,
     },
     {
+      label: 'Open Upload Log',
+      click: () => {
+        if (!fs.existsSync(getUploadLogPath())) {
+          writeUploadLog('No uploads yet');
+        }
+        shell.openPath(getUploadLogPath());
+      },
+    },
+    {
       label: 'Quit Tracker',
       click: () => {
         app.isQuiting = true;
@@ -2667,6 +2737,7 @@ function recordUploadResult(ok, error, what = 'data') {
 
 // The offline queue lives on disk, so failed uploads don't stay in memory.
 function queueScreenshot(token, owner, takenAt, fileName, buffer) {
+  writeUploadLog(`QUEUED on this PC, will upload later  file=${fileName}`);
   try {
     db.prepare(
       `
@@ -2686,6 +2757,7 @@ function queueScreenshot(token, owner, takenAt, fileName, buffer) {
 }
 
 function queueAppWebsiteDetails(token, owner, fileName, json) {
+  writeUploadLog(`QUEUED on this PC, will upload later  file=${fileName}`);
   try {
     db.prepare(
       `
