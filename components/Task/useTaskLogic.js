@@ -13,6 +13,16 @@ import {
 } from '../../utils/constants';
 import axios from 'axios';
 
+// The main process keeps only the newest typed text; textOffset counts what was
+// dropped from the front, so positions are compared across the whole session.
+const textEnd = (stats) =>
+  (stats?.textOffset || 0) + (stats?.accumulatedText?.length || 0);
+
+const getNewText = (stats, lastStats) =>
+  stats?.accumulatedText?.slice(
+    Math.max(0, textEnd(lastStats) - (stats?.textOffset || 0))
+  );
+
 const useTaskLogic = (
   ownerId,
   authToken,
@@ -243,9 +253,7 @@ const useTaskLogic = (
           updatedStats?.keyCount,
           lastStats.keyCount
         ),
-        keyPressed: updatedStats?.accumulatedText?.slice(
-          lastStats?.accumulatedText?.length
-        ),
+        keyPressed: getNewText(updatedStats, lastStats),
         // appWebsiteDetails: updatedStats?.appWebsiteDetails?.slice(
         //   0,
         //   updatedStats?.appWebsiteDetails?.length -
@@ -258,6 +266,7 @@ const useTaskLogic = (
         scrollCount: +updatedStats?.scrollCount,
         keyCount: +updatedStats?.keyCount,
         accumulatedText: updatedStats?.accumulatedText,
+        textOffset: updatedStats?.textOffset,
         // appWebsiteDetails: updatedStats?.appWebsiteDetails,
       };
 
@@ -551,9 +560,7 @@ const useTaskLogic = (
       ),
       scroll: getPositiveDifference(stats?.scrollCount, lastStats.scrollCount),
       keystroke: getPositiveDifference(stats?.keyCount, lastStats.keyCount),
-      keyPressed: stats?.accumulatedText?.slice(
-        lastStats?.accumulatedText?.length
-      ),
+      keyPressed: getNewText(stats, lastStats),
       // appWebsiteDetails: stats?.appWebsiteDetails?.slice(
       //   0,
       //   stats?.appWebsiteDetails?.length - lastStats?.appWebsiteDetails?.length
@@ -713,6 +720,7 @@ const useTaskLogic = (
               scrollCount: +updatedStats?.scrollCount,
               keyCount: +updatedStats?.keyCount,
               accumulatedText: updatedStats?.accumulatedText,
+              textOffset: updatedStats?.textOffset,
               // appWebsiteDetails: updatedStats?.appWebsiteDetails,
             };
 
@@ -888,6 +896,7 @@ const useTaskLogic = (
           scrollCount: +stats?.scrollCount,
           keyCount: +stats?.keyCount,
           accumulatedText: stats?.accumulatedText,
+          textOffset: stats?.textOffset,
         };
         setHasInitialisedLastStats(false);
       }

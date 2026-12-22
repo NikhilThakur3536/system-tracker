@@ -12,6 +12,9 @@ const {
 const { machineIdSync } = require('node-machine-id');
 //updates
 const sharp = require('sharp');
+// Don't keep decoded screenshots cached in native memory between captures.
+sharp.cache(false);
+sharp.concurrency(1);
 const rawSettings = require('electron-settings');
 
 // ------- Safe settings store -------
@@ -117,7 +120,9 @@ axios.defaults.timeout = API_TIMEOUT_MS;
 
 // Environment related set up
 const IS_PRODUCTION = true;
-const API_URL = `https://webtracker${IS_PRODUCTION ? 'dev' : ''}.infoware.xyz`;
+// Must match BASE_URL in utils/constants.js: the window logs in there, and the
+// token it gets is what this process uploads with.
+const API_URL = 'https://webtrackerprod.infoware.xyz';
 const DOMAIN_TYPE = IS_PRODUCTION ? 'test' : 'test';
 
 const domainId =
@@ -865,6 +870,10 @@ let clickCount = 0;
 let scrollCount = 0;
 let keyCount = 0;
 let accumulatedText = '';
+// Only the newest typed text is kept in memory. textOffset counts the dropped
+// characters so the window can still tell which text it has already sent.
+const MAX_ACCUMULATED_TEXT = 50000;
+let textOffset = 0;
 
 // Last Activity time
 let lastActivityTime = Date.now();
@@ -1061,10 +1070,17 @@ function deleteRowsAndResetSequence(table, ids) {
   }
 }
 
-async function getSignedUrls(authToken, files) {
+// Queued rows are uploaded under the owner they were recorded for. Returns the
+// leading rows of a batch that share the first row's owner.
+function sameOwnerPrefix(rows) {
+  const end = rows.findIndex((row) => row.ownerId !== rows[0].ownerId);
+  return end === -1 ? rows : rows.slice(0, end);
+}
+
+async function getSignedUrls(authToken, files, owner) {
   const response = await axios.post(
     `${API_BASE_URL}/employee/v5/media/generate-multiple-signed-urls`,
-    { ownerId, files },
+    { ownerId: owner, files },
     {
       headers: {
         Authorization: `Bearer ${authToken}`,
@@ -1086,10 +1102,10 @@ async function getSignedUrls(authToken, files) {
   return signedUrls;
 }
 
-async function addMedia(authToken, medias) {
+async function addMedia(authToken, medias, owner) {
   await axios.post(
     `${API_BASE_URL}/employee/v5/media/add`,
-    { ownerId, medias },
+    { ownerId: owner, medias },
     {
       headers: {
         Authorization: `Bearer ${authToken}`,
@@ -1191,13 +1207,15 @@ async function syncOfflineScreenshots(authToken) {
   let nextId = pendingRows[0]?.id;
 
   while (processed < pendingRows.length && nextId !== undefined) {
-    const batch = selectBatch.all(nextId, OFFLINE_SCREENSHOT_BATCH_SIZE);
-    if (!batch.length) break;
+    const rows = selectBatch.all(nextId, OFFLINE_SCREENSHOT_BATCH_SIZE);
+    if (!rows.length) break;
+    const batch = sameOwnerPrefix(rows);
 
     try {
       const signedUrls = await getSignedUrls(
         authToken,
-        batch.map((row) => ({ fileType, fileName: row.fileName }))
+        batch.map((row) => ({ fileType, fileName: row.fileName })),
+        batch[0].ownerId
       );
 
       await Promise.all(
@@ -1215,7 +1233,8 @@ async function syncOfflineScreenshots(authToken) {
           url: signedUrls[idx].split('?')[0],
           type: fileType,
           createdAt: new Date(row.screenshotTakenTime).toISOString(),
-        }))
+        })),
+        batch[0].ownerId
       );
 
       deleteRowsAndResetSequence(
@@ -1240,15 +1259,21 @@ async function syncOfflineScreenshots(authToken) {
 
 async function syncOfflineAppWebsiteDetails(authToken) {
   const fileType = 'application/json';
-  const rows = db.prepare('SELECT * FROM offlineAppWebsiteDetails').all();
+  const selectBatch = db.prepare(
+    'SELECT * FROM offlineAppWebsiteDetails ORDER BY id LIMIT ?'
+  );
 
-  for (let i = 0; i < rows.length; i += OFFLINE_APP_DETAILS_BATCH_SIZE) {
-    const batch = rows.slice(i, i + OFFLINE_APP_DETAILS_BATCH_SIZE);
+  // Uploaded rows are deleted, so each pass reads the next oldest ones.
+  for (;;) {
+    const rows = selectBatch.all(OFFLINE_APP_DETAILS_BATCH_SIZE);
+    if (!rows.length) return;
+    const batch = sameOwnerPrefix(rows);
 
     try {
       const signedUrls = await getSignedUrls(
         authToken,
-        batch.map((row) => ({ fileType, fileName: row.fileName }))
+        batch.map((row) => ({ fileType, fileName: row.fileName })),
+        batch[0].ownerId
       );
 
       await Promise.all(
@@ -1265,7 +1290,8 @@ async function syncOfflineAppWebsiteDetails(authToken) {
         batch.map((_, idx) => ({
           url: signedUrls[idx].split('?')[0],
           type: 'text/plain',
-        }))
+        })),
+        batch[0].ownerId
       );
 
       deleteRowsAndResetSequence(
@@ -1274,7 +1300,10 @@ async function syncOfflineAppWebsiteDetails(authToken) {
       );
     } catch (err) {
       console.error('Failed to sync app website details rows:', err);
-      reportOfflineSyncFailure('app usage records', rows.length - i, err);
+      const { count } = db
+        .prepare('SELECT COUNT(*) as count FROM offlineAppWebsiteDetails')
+        .get();
+      reportOfflineSyncFailure('app usage records', count, err);
       return;
     }
   }
@@ -1289,6 +1318,22 @@ function reportOfflineSyncFailure(what, count, error) {
     detail: describeError(error),
     action: 'retry-sync',
   });
+}
+
+// Uploads anything still queued. Called when an upload succeeds (the server is
+// reachable again) and at startup, not only on an offline -> online change.
+function syncQueuedData() {
+  try {
+    const { count } = db
+      .prepare(
+        `SELECT (SELECT COUNT(*) FROM offlineScreenshots) +
+                (SELECT COUNT(*) FROM offlineAppWebsiteDetails) AS count`
+      )
+      .get();
+    if (count > 0) syncOfflineData();
+  } catch (error) {
+    console.error('Failed to check the upload queue:', error);
+  }
 }
 
 async function runOfflineSync() {
@@ -1803,6 +1848,7 @@ async function startPostWindowTasks() {
       authToken = storeToken;
       await fetchCaptureInterval();
       await loadStats();
+      syncQueuedData();
 
       setTimeout(() => {
         sendToRenderer('update-stats', stats);
@@ -2222,7 +2268,7 @@ function flushStatsSync() {
   if (!isLogging) return;
 
   try {
-    store.setSync('stats', stats);
+    store.setSync('stats', persistableStats(stats));
   } catch (error) {
     console.error('Failed to save stats on exit:', error);
   }
@@ -2269,6 +2315,7 @@ async function updateStats(isActivity = false) {
     scrollCount,
     keyCount,
     accumulatedText,
+    textOffset,
     lastActive: moment(lastActivityTime).format('hh:mm:ss A'),
     appWebsites,
     appWebsiteDetails,
@@ -2281,6 +2328,7 @@ async function updateStats(isActivity = false) {
     scrollCount,
     keyCount,
     accumulatedText,
+    textOffset,
     lastActive: stats.lastActive,
     appWebsites,
   });
@@ -2347,27 +2395,45 @@ const keyboardListener = new GlobalKeyboardListener({
     },
   },
 });
-keyboardListener.addListener((e) => {
-  if (isLogging && !isMainWindowFocused()) {
-    if (e.name === 'MOUSE LEFT' || e.name === 'MOUSE RIGHT') {
-      if (e.state === 'UP') {
-        clickCount++;
-      }
-    } else {
-      if (e.state === 'DOWN') {
-        keyCount++;
-        accumulatedText +=
-          e.name === 'SPACE'
-            ? ' '
-            : e.name?.length === 1
-              ? e.name?.toLowerCase()
-              : '';
-      }
-    }
+keyboardListener
+  .addListener((e) => {
+    if (isLogging && !isMainWindowFocused()) {
+      if (e.name === 'MOUSE LEFT' || e.name === 'MOUSE RIGHT') {
+        if (e.state === 'UP') {
+          clickCount++;
+        }
+      } else {
+        if (e.state === 'DOWN') {
+          keyCount++;
+          accumulatedText +=
+            e.name === 'SPACE'
+              ? ' '
+              : e.name?.length === 1
+                ? e.name?.toLowerCase()
+                : '';
 
-    recordActivity();
-  }
-});
+          const excess = accumulatedText.length - MAX_ACCUMULATED_TEXT;
+          if (excess > 0) {
+            accumulatedText = accumulatedText.slice(excess);
+            textOffset += excess;
+          }
+        }
+      }
+
+      recordActivity();
+    }
+  })
+  // Starting WinKeyServer.exe can fail outright ('spawn UNKNOWN') when Windows
+  // or antivirus blocks it. Say so, instead of losing keystrokes silently.
+  .catch((error) => {
+    console.error('Failed to start keyboard listener:', error);
+    sendCrashReport('keyboard-listener-start', error);
+    notifyBlocker(
+      'keyboard-monitor',
+      'Keyboard and click tracking could not start. Windows Security or antivirus is blocking it. Ask your IT team to allow Activity Tracker.',
+      { detail: error?.message, severity: 'error' }
+    );
+  });
 
 function stopKeyboardListener() {
   try {
@@ -2399,8 +2465,8 @@ let isStartingScrollTracker = false;
 function isScrollTrackerRunning() {
   return Boolean(
     scrollTrackerProcess &&
-      scrollTrackerProcess.exitCode === null &&
-      scrollTrackerProcess.signalCode === null
+    scrollTrackerProcess.exitCode === null &&
+    scrollTrackerProcess.signalCode === null
   );
 }
 
@@ -2599,6 +2665,44 @@ function recordUploadResult(ok, error, what = 'data') {
   }
 }
 
+// The offline queue lives on disk, so failed uploads don't stay in memory.
+function queueScreenshot(token, owner, takenAt, fileName, buffer) {
+  try {
+    db.prepare(
+      `
+      INSERT INTO offlineScreenshots (
+        authToken,
+        ownerId,
+        screenshotTakenTime,
+        fileName,
+        screenshotBlob
+      ) VALUES (?, ?, ?, ?, ?)
+    `
+    ).run(token, owner, takenAt, fileName, buffer);
+  } catch (err) {
+    console.error('Failed to save screenshot offline:', err);
+    reportOfflineSaveFailure(err);
+  }
+}
+
+function queueAppWebsiteDetails(token, owner, fileName, json) {
+  try {
+    db.prepare(
+      `
+      INSERT INTO offlineAppWebsiteDetails (
+        authToken,
+        ownerId,
+        fileName,
+        appWebsiteDetailsJSON
+      ) VALUES (?, ?, ?, ?)
+    `
+    ).run(token, owner, fileName, json);
+  } catch (err) {
+    console.error('Failed to save app usage details offline:', err);
+    reportOfflineSaveFailure(err);
+  }
+}
+
 function reportOfflineSaveFailure(error) {
   reportIssue({
     id: 'offline-save-failed',
@@ -2610,8 +2714,15 @@ function reportOfflineSaveFailure(error) {
   });
 }
 
+// A slow upload must not let captures pile up in memory.
+let isCapturingScreenshot = false;
+
 async function captureAndSaveScreenshot() {
   // SCREENSHOT, BACKGROUND, NO-SCREENSHOT, BLURRED-SCREENSHOT
+  if (isCapturingScreenshot) return;
+  isCapturingScreenshot = true;
+  // Set until the screenshot is uploaded or queued.
+  let unsent = null;
 
   try {
     if (screenshotType === 'NO-SCREENSHOT') {
@@ -2697,35 +2808,24 @@ async function captureAndSaveScreenshot() {
         throw new Error('ownerId or authToken not set');
       }
 
+      const shot = [
+        authToken,
+        ownerId,
+        new Date().toISOString(),
+        fileName,
+        screenshotBuffer,
+      ];
+
       if (isOffline) {
-        try {
-          db.prepare(
-            `
-            INSERT INTO offlineScreenshots (
-              authToken,
-              ownerId,
-              screenshotTakenTime,
-              fileName,
-              screenshotBlob
-            ) VALUES (?, ?, ?, ?, ?)
-          `
-          ).run(
-            authToken,
-            ownerId,
-            new Date().toISOString(),
-            fileName,
-            screenshotBuffer
-          );
-        } catch (err) {
-          console.error('Failed to save screenshot offline:', err);
-          reportOfflineSaveFailure(err);
-        }
+        queueScreenshot(...shot);
       } else {
+        unsent = shot;
+        const owner = ownerId;
         const fileType = 'image/png';
         const response = await axios.post(
           `${API_BASE_URL}/employee/v5/media/generate-signed-url`,
           {
-            ownerId,
+            ownerId: owner,
             fileName,
             fileType,
           },
@@ -2750,7 +2850,7 @@ async function captureAndSaveScreenshot() {
 
         await axios.post(
           `${API_BASE_URL}/employee/v5/media/add`,
-          { ownerId, medias: [{ url: mediaUrl, type: fileType }] },
+          { ownerId: owner, medias: [{ url: mediaUrl, type: fileType }] },
           {
             headers: {
               Authorization: `Bearer ${authToken}`,
@@ -2759,12 +2859,17 @@ async function captureAndSaveScreenshot() {
           }
         );
 
+        unsent = null;
         recordUploadResult(true);
+        syncQueuedData();
       }
     }
   } catch (error) {
     console.error('Error capturing or uploading screenshot:', error);
+    if (unsent) queueScreenshot(...unsent);
     if (error?.isAxiosError) recordUploadResult(false, error, 'screenshots');
+  } finally {
+    isCapturingScreenshot = false;
   }
 }
 
@@ -2790,6 +2895,9 @@ function stopScreenshotCapture() {
 // ------- App Website Details Start -------
 
 async function uploadAppWebsiteDetails() {
+  // Set until the details are uploaded or queued.
+  let unsent = null;
+
   try {
     authToken = authToken || (await store.get('authToken'));
     ownerId = ownerId || (await store.get('ownerId'));
@@ -2797,6 +2905,11 @@ async function uploadAppWebsiteDetails() {
     if (!ownerId || !authToken) {
       throw new Error('ownerId or authToken not set');
     }
+    if (!appWebsiteDetails?.length) return;
+
+    // Kept locally: ownerId is cleared as soon as tracking stops.
+    const owner = ownerId;
+    const token = authToken;
 
     const appWebsiteDetailsDifference = appWebsiteDetails?.slice(
       0,
@@ -2816,29 +2929,16 @@ async function uploadAppWebsiteDetails() {
     lastAppWebsiteDetails = [];
 
     if (isOffline) {
-      try {
-        db.prepare(
-          `
-          INSERT INTO offlineAppWebsiteDetails (
-            authToken,
-            ownerId,
-            fileName,
-            appWebsiteDetailsJSON
-          ) VALUES (?, ?, ?, ?)
-        `
-        ).run(authToken, ownerId, fileName, jsonString);
-      } catch (err) {
-        console.error('Failed to save app usage details offline:', err);
-        reportOfflineSaveFailure(err);
-      }
+      queueAppWebsiteDetails(token, owner, fileName, jsonString);
     } else {
+      unsent = [token, owner, fileName, jsonString];
       const fileBuffer = Buffer.from(jsonString, 'utf-8');
       const fileType = 'application/json';
 
       const response = await axios.post(
         `${API_BASE_URL}/employee/v5/media/generate-signed-url`,
         {
-          ownerId,
+          ownerId: owner,
           fileName,
           fileType,
         },
@@ -2863,7 +2963,7 @@ async function uploadAppWebsiteDetails() {
 
       await axios.post(
         `${API_BASE_URL}/employee/v5/media/add`,
-        { ownerId, medias: [{ url: docUrl, type: 'text/plain' }] },
+        { ownerId: owner, medias: [{ url: docUrl, type: 'text/plain' }] },
         {
           headers: {
             Authorization: `Bearer ${authToken}`,
@@ -2872,10 +2972,13 @@ async function uploadAppWebsiteDetails() {
         }
       );
 
+      unsent = null;
       recordUploadResult(true);
+      syncQueuedData();
     }
   } catch (error) {
     console.error('Error uploading app website details:', error);
+    if (unsent) queueAppWebsiteDetails(...unsent);
     if (error?.isAxiosError) {
       recordUploadResult(false, error, 'app usage details');
     }
@@ -2916,6 +3019,7 @@ ipcMain.handle('start-logging', async () => {
   scrollCount = 0;
   keyCount = 0;
   accumulatedText = '';
+  textOffset = 0;
   lastActivityTime = Date.now();
   lastActiveWindow = null;
   appWebsites = [];
@@ -2935,6 +3039,7 @@ ipcMain.handle('restart-logging', async () => {
   scrollCount = savedStats.scrollCount || 0;
   keyCount = savedStats.keyCount || 0;
   accumulatedText = savedStats.accumulatedText || '';
+  textOffset = savedStats.textOffset || 0;
   lastActivityTime = Date.now();
   lastActiveWindow = await getActiveWindowInfo();
   appWebsites = savedStats.appWebsites || [];
@@ -2970,6 +3075,9 @@ ipcMain.handle('get-location', async () => {
 });
 
 ipcMain.on('stop-logging', () => {
+  // Send what was collected since the last interval (all of it, for a session
+  // shorter than the interval).
+  uploadAppWebsiteDetails();
   isLogging = false;
   cancelPendingStatsWork();
   stopScreenshotCapture();
@@ -3035,8 +3143,15 @@ ipcMain.on('show-tray-alert', () => {
   });
 });
 
+// appWebsiteDetails is never read back, so it is left out of settings.json.
+function persistableStats({ appWebsiteDetails, ...rest }) {
+  return rest;
+}
+
 function saveStats(stats) {
-  store.set('stats', stats).catch((error) => reportSettingsWriteFailure(error));
+  store
+    .set('stats', persistableStats(stats))
+    .catch((error) => reportSettingsWriteFailure(error));
 }
 
 function reportSettingsWriteFailure(error) {
@@ -3058,7 +3173,8 @@ async function loadStats() {
     clickCount = stats.clickCount;
     scrollCount = stats.scrollCount || 0;
     keyCount = stats.keyCount;
-    accumulatedText = stats.accumulatedText;
+    accumulatedText = stats.accumulatedText || '';
+    textOffset = stats.textOffset || 0;
     lastActivityTime = Date.now();
     appWebsites = stats.appWebsites || [];
     // Saved details were already handled before the restart (they were never
