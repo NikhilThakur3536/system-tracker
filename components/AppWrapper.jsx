@@ -107,6 +107,10 @@ const AppWrapper = ({ children }) => {
     return () => {
       window.removeEventListener('offline', handleOffline);
       window.removeEventListener('online', handleOnline);
+      connection?.removeEventListener('change', handleConnectionChange);
+      // Stop the retry loop too, so a remount can't run two of them.
+      clearTimeout(pollingInterval.current);
+      pollingInterval.current = null;
     };
   }, [isElectron]);
 

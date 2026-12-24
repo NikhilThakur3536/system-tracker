@@ -1132,6 +1132,31 @@ ipcMain.handle('should-not-remove-timer', async () => {
 // every stored screenshot into memory at once. Only one sync runs at a time.
 const OFFLINE_SCREENSHOT_BATCH_SIZE = 5;
 const OFFLINE_APP_DETAILS_BATCH_SIZE = 20;
+const OFFLINE_STATS_BATCH_SIZE = 100;
+
+// Limits for data waiting to upload, so it can't fill the disk. When a limit
+// is reached the oldest rows are dropped.
+const OFFLINE_ROW_LIMITS = {
+  offlineScreenshots: 3000,
+  offlineAppWebsiteDetails: 5000,
+  offlineStats: 20000,
+};
+
+function trimOfflineTable(table) {
+  // Table names are the fixed keys above, never user input.
+  const { changes } = db
+    .prepare(
+      `DELETE FROM ${table} WHERE id <=
+         (SELECT id FROM ${table} ORDER BY id DESC LIMIT 1 OFFSET ?)`
+    )
+    .run(OFFLINE_ROW_LIMITS[table]);
+
+  if (changes > 0) {
+    writeUploadLog(
+      `DROPPED ${changes} oldest row(s) from ${table}: offline storage limit reached`
+    );
+  }
+}
 
 let offlineSyncPromise = null;
 
@@ -1219,78 +1244,92 @@ async function addMedia(authToken, medias, owner) {
 }
 
 async function syncOfflineStats(authToken) {
-  const statsRows = db.prepare('SELECT * FROM offlineStats').all();
-  if (!statsRows.length) return;
+  const selectBatch = db.prepare(
+    'SELECT * FROM offlineStats ORDER BY id LIMIT ?'
+  );
+  let rows = selectBatch.all(OFFLINE_STATS_BATCH_SIZE);
+  if (!rows.length) return;
 
   sendToRenderer('sync-processing', true);
   shouldNotRemoveTimer = true;
 
   try {
-    const filteredProjectTaskActivityDetails = statsRows.filter(
-      (row) => row?.mouseClick >= 0 && row?.keystroke >= 0 && row?.scroll >= 0
-    );
+    // Small batches, so days of offline records are never sent in one request.
+    while (rows.length) {
+      const batch = sameOwnerPrefix(rows);
 
-    const projectTaskActivityDetails = filteredProjectTaskActivityDetails.map(
-      (row) => {
-        let startTime = row.intervalStartTime;
-        const endTime = row.intervalEndTime;
+      const filteredProjectTaskActivityDetails = batch.filter(
+        (row) => row?.mouseClick >= 0 && row?.keystroke >= 0 && row?.scroll >= 0
+      );
 
-        const isEpochStartTime =
-          startTime &&
-          !isNaN(new Date(startTime).getTime()) &&
-          new Date(startTime).getTime() === 0;
+      const projectTaskActivityDetails = filteredProjectTaskActivityDetails.map(
+        (row) => {
+          let startTime = row.intervalStartTime;
+          const endTime = row.intervalEndTime;
 
-        if (isEpochStartTime && endTime) {
-          const calculatedStartTime = new Date(
-            new Date(endTime).getTime() -
-              (activityIntervalMinutes || DEFAULT_ACTIVITY_INTERVAL) * 60 * 1000
-          );
+          const isEpochStartTime =
+            startTime &&
+            !isNaN(new Date(startTime).getTime()) &&
+            new Date(startTime).getTime() === 0;
 
-          startTime = calculatedStartTime.toISOString();
-        }
+          if (isEpochStartTime && endTime) {
+            const calculatedStartTime = new Date(
+              new Date(endTime).getTime() -
+                (activityIntervalMinutes || DEFAULT_ACTIVITY_INTERVAL) *
+                  60 *
+                  1000
+            );
 
-        return {
-          projectTaskActivityId: row.projectTaskActivityId,
-          mouseClick: row.mouseClick ?? 0,
-          keystroke: row.keystroke ?? 0,
-          keyPressed: row.keyPressed ?? '',
-          scroll: row.scroll ?? 0,
-          appWebsites: safeParseJSON(row.appWebsites, []),
-          startTime: startTime ?? '',
-          endTime: endTime ?? '',
-          timezone: row.timezone || 'unknown',
-        };
-      }
-    );
+            startTime = calculatedStartTime.toISOString();
+          }
 
-    if (projectTaskActivityDetails.length > 0) {
-      const payload = {
-        ownerId:
-          ownerId || (await store.get('ownerId')) || statsRows[0]?.ownerId,
-        projectTaskActivityDetails,
-        deviceId,
-      };
-
-      await axios.post(
-        `${API_BASE_URL}/employee/v5/project/project/task/activity/detail/add/bulk`,
-        payload,
-        {
-          headers: {
-            Authorization: `Bearer ${authToken}`,
-            'Content-Type': 'application/json',
-          },
+          return {
+            projectTaskActivityId: row.projectTaskActivityId,
+            mouseClick: row.mouseClick ?? 0,
+            keystroke: row.keystroke ?? 0,
+            keyPressed: row.keyPressed ?? '',
+            scroll: row.scroll ?? 0,
+            appWebsites: safeParseJSON(row.appWebsites, []),
+            startTime: startTime ?? '',
+            endTime: endTime ?? '',
+            timezone: row.timezone || 'unknown',
+          };
         }
       );
 
-      // Remove synced rows
+      if (projectTaskActivityDetails.length > 0) {
+        const payload = {
+          ownerId: batch[0].ownerId || ownerId || (await store.get('ownerId')),
+          projectTaskActivityDetails,
+          deviceId,
+        };
+
+        await axios.post(
+          `${API_BASE_URL}/employee/v5/project/project/task/activity/detail/add/bulk`,
+          payload,
+          {
+            headers: {
+              Authorization: `Bearer ${authToken}`,
+              'Content-Type': 'application/json',
+            },
+          }
+        );
+      }
+
+      // Remove synced (and unusable) rows before reading the next batch.
       deleteRowsAndResetSequence(
         'offlineStats',
-        statsRows.map((row) => row.id)
+        batch.map((row) => row.id)
       );
+
+      rows = selectBatch.all(OFFLINE_STATS_BATCH_SIZE);
     }
   } catch (err) {
     console.error('Failed to sync stats row:', err);
-    reportOfflineSyncFailure('activity records', statsRows.length, err);
+    const { count } = db
+      .prepare('SELECT COUNT(*) as count FROM offlineStats')
+      .get();
+    reportOfflineSyncFailure('activity records', count, err);
   } finally {
     sendToRenderer('sync-processing', false);
   }
@@ -1429,7 +1468,8 @@ function syncQueuedData() {
   try {
     const { count } = db
       .prepare(
-        `SELECT (SELECT COUNT(*) FROM offlineScreenshots) +
+        `SELECT (SELECT COUNT(*) FROM offlineStats) +
+                (SELECT COUNT(*) FROM offlineScreenshots) +
                 (SELECT COUNT(*) FROM offlineAppWebsiteDetails) AS count`
       )
       .get();
@@ -1567,6 +1607,7 @@ ipcMain.handle('offline-activity-data', async (event, data) => {
         data.endTime,
         data.timezone
       );
+      trimOfflineTable('offlineStats');
     }
   } catch (error) {
     console.error('Failed to save offline activity:', error);
@@ -2792,6 +2833,7 @@ function queueScreenshot(token, owner, takenAt, fileName, buffer) {
       ) VALUES (?, ?, ?, ?, ?)
     `
     ).run(token, owner, takenAt, fileName, buffer);
+    trimOfflineTable('offlineScreenshots');
   } catch (err) {
     console.error('Failed to save screenshot offline:', err);
     reportOfflineSaveFailure(err);
@@ -2811,6 +2853,7 @@ function queueAppWebsiteDetails(token, owner, fileName, json) {
       ) VALUES (?, ?, ?, ?)
     `
     ).run(token, owner, fileName, json);
+    trimOfflineTable('offlineAppWebsiteDetails');
   } catch (err) {
     console.error('Failed to save app usage details offline:', err);
     reportOfflineSaveFailure(err);
